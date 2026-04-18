@@ -387,6 +387,11 @@ pub struct Workspace {
     pub last_pane_rects: Vec<(usize, Rect)>,
     pub last_file_tree_rect: Option<Rect>,
     pub last_preview_rect: Option<Rect>,
+    /// Code-block copy badges painted in the last frame, keyed by the
+    /// pane that owns them. Each entry pairs the clickable badge `Rect`
+    /// with the full block text, so a mouse click can copy without
+    /// re-scanning.
+    pub last_code_block_badges: HashMap<usize, Vec<(Rect, String)>>,
 }
 
 impl Workspace {
@@ -417,6 +422,7 @@ impl Workspace {
             last_pane_rects: Vec::new(),
             last_file_tree_rect: None,
             last_preview_rect: None,
+            last_code_block_badges: HashMap::new(),
         })
     }
 
@@ -454,6 +460,11 @@ pub struct App {
     next_pane_id: usize,
     pub dirty: bool,
     pub paste_cooldown: u8, // frames to skip rendering after paste
+    /// Phase 4: feedback for a recent code-block copy. Holds the
+    /// clicked badge's `Rect`, the 1-based block index used by the
+    /// status-bar "Copied [N]" indicator, and the remaining frame
+    /// countdown. Decremented every frame in the event loop.
+    pub copy_feedback: Option<(Rect, usize, u8)>,
     /// Frames to skip rendering after a layout change (split, close,
     /// sidebar toggle, terminal resize). Gives Claude Code / bash time
     /// to process SIGWINCH and send a fresh redraw before we paint,
@@ -518,6 +529,7 @@ impl App {
             next_pane_id: 2,
             dirty: true,
             paste_cooldown: 0,
+            copy_feedback: None,
             resize_cooldown: 0,
             last_term_size: (cols, rows),
             file_tree_width: 20,
@@ -550,6 +562,7 @@ impl App {
             let _ = cb.set_text(text);
         }
     }
+
 
     /// Drop the current selection if it targets the preview. Called
     /// whenever preview state shifts (scroll, new file) so the
@@ -764,6 +777,7 @@ impl App {
                 }
             }
         }
+
 
         // Ctrl+Right — next pane
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Right {
@@ -1365,6 +1379,39 @@ impl App {
                         let _ = self.new_tab();
                         return;
                     }
+                }
+
+                // Phase 4: clicking a code-block badge copies the block
+                // to the clipboard. We check this before pane-body hit
+                // testing so the click isn't mistaken for the start of
+                // a text selection drag.
+                let badge_hit: Option<(Rect, usize, String)> = {
+                    let badges = &self.ws().last_code_block_badges;
+                    let mut found = None;
+                    'outer: for pane_badges in badges.values() {
+                        for (idx, (rect, text)) in pane_badges.iter().enumerate() {
+                            if col >= rect.x
+                                && col < rect.x + rect.width
+                                && row >= rect.y
+                                && row < rect.y + rect.height
+                            {
+                                // 1-based so the status-bar hint
+                                // lines up with the `[N]` badge.
+                                found = Some((*rect, idx + 1, text.clone()));
+                                break 'outer;
+                            }
+                        }
+                    }
+                    found
+                };
+                if let Some((rect, block_idx, text)) = badge_hit {
+                    self.copy_to_clipboard(&text);
+                    // Flash `[✓]` on the clicked badge for ~1 second
+                    // (30 fps × 30 frames) so the user gets a clear
+                    // visual confirmation that the copy happened.
+                    self.copy_feedback = Some((rect, block_idx, 30));
+                    self.dirty = true;
+                    return;
                 }
 
                 // Check border drag (file tree / preview)

@@ -1,6 +1,7 @@
 mod app;
 mod claude_monitor;
 mod cli;
+mod code_block;
 mod filetree;
 mod ipc;
 mod layout_config;
@@ -216,6 +217,18 @@ fn run_event_loop(
             app.paste_cooldown -= 1;
             if app.paste_cooldown == 0 {
                 app.dirty = true;
+            }
+        }
+
+        // Phase 4: drive the `[✓]` copy-confirmation badge timer.
+        // Tick it every frame and flip the flash off once it reaches
+        // zero so the badge reverts to its normal `[N]` label and
+        // the status-bar "Copied [N]" hint disappears.
+        if let Some((_, _, ref mut n)) = app.copy_feedback {
+            *n = n.saturating_sub(1);
+            app.dirty = true;
+            if *n == 0 {
+                app.copy_feedback = None;
             }
         }
 

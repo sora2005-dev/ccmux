@@ -242,6 +242,57 @@ impl Pane {
         parser.screen().scrollback() > 0
     }
 
+    /// Materialize each visible screen row with just the structural
+    /// metadata the Claude-bullet detector needs: the row's text, a
+    /// non-whitespace char count (for "is this blank?"), and whether
+    /// any Unicode box-drawing chars are present (for "is this UI
+    /// chrome?"). Cell foreground colour is intentionally ignored —
+    /// Claude Code renders continuation lines like `ls -la` with no
+    /// syntax highlighting, so keying off colour would miss them.
+    pub fn colored_rows(&self) -> Vec<crate::code_block::ColoredRow> {
+        let parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let mut out = Vec::with_capacity(rows as usize);
+        for r in 0..rows {
+            let mut line = String::with_capacity(cols as usize);
+            let mut non_empty_count = 0usize;
+            let mut has_box_char = false;
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    let contents = cell.contents();
+                    if contents.is_empty() {
+                        line.push(' ');
+                        continue;
+                    }
+                    line.push_str(contents);
+                    for ch in contents.chars() {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        non_empty_count += 1;
+                        if crate::code_block::is_box_char(ch) {
+                            has_box_char = true;
+                        }
+                    }
+                }
+            }
+            out.push(crate::code_block::ColoredRow {
+                text: line,
+                non_empty_count,
+                has_box_char,
+            });
+        }
+        out
+    }
+
+    /// Detect code blocks in the currently-visible screen using the
+    /// Claude-Code-specific bullet-based detector.
+    pub fn code_blocks(&self) -> Vec<crate::code_block::CodeBlock> {
+        let rows = self.colored_rows();
+        crate::code_block::detect_claude_blocks(&rows)
+    }
+
     /// Check if Claude Code is running in this pane (by window title).
     pub fn is_claude_running(&self) -> bool {
         if let Ok(t) = self.title.lock() {
