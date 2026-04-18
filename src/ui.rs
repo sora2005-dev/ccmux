@@ -586,13 +586,9 @@ fn overlay_code_block_badges(
                 cell.set_style(style);
             }
         }
-        // Strip the CLAUDE.md "2-line rule" comment header before
-        // stashing the text on the badge — that padding comment is
-        // there for the detector, not to be pasted into a shell.
-        out.push((
-            badge_rect,
-            crate::code_block::strip_leading_comments(&block.text),
-        ));
+        // The detector already strips the `[cc]` marker from the
+        // block text, so the clipboard gets the command itself.
+        out.push((badge_rect, block.text.clone()));
     }
     out
 }
