@@ -359,6 +359,11 @@ fn render_panes(app: &mut App, frame: &mut Frame, area: Rect) {
     let focused_id = app.ws().focused_pane_id;
     let focus_target = app.ws().focus_target;
     let selection = app.selection.clone();
+    // Phase 4 copy-confirmation: while the countdown is live the badge
+    // at this rect renders as `[✓]` instead of the block number.
+    let copy_feedback_rect = app.copy_feedback.map(|(r, _, _)| r);
+    let mut all_badges: std::collections::HashMap<usize, Vec<(Rect, String)>> =
+        std::collections::HashMap::new();
     for (pane_id, rect) in rects {
         if let Some(pane) = app.ws().panes.get(&pane_id) {
             let is_focused = pane_id == focused_id && focus_target == FocusTarget::Pane;
@@ -366,9 +371,24 @@ fn render_panes(app: &mut App, frame: &mut Frame, area: Rect) {
                 matches!(s.target, crate::app::SelectionTarget::Pane(id) if id == pane_id)
             });
             let claude_state = app.claude_monitor.state(pane_id);
-            render_single_pane(pane, is_focused, pane_sel, &claude_state, frame, rect);
+            let badges = render_single_pane(
+                pane,
+                is_focused,
+                pane_sel,
+                &claude_state,
+                frame,
+                rect,
+                copy_feedback_rect,
+            );
+            if !badges.is_empty() {
+                all_badges.insert(pane_id, badges);
+            }
         }
     }
+    // Publish the freshly-rendered badge rects for the mouse-click
+    // handler. Panes with no visible code block are omitted so stale
+    // entries from a previous frame don't linger.
+    app.ws_mut().last_code_block_badges = all_badges;
 }
 
 fn render_single_pane(
@@ -378,7 +398,8 @@ fn render_single_pane(
     claude_state: &crate::claude_monitor::ClaudeState,
     frame: &mut Frame,
     area: Rect,
-) {
+    copy_feedback_rect: Option<Rect>,
+) -> Vec<(Rect, String)> {
     let is_claude = pane.is_claude_running();
     let border_color = if is_focused && is_claude {
         ACCENT_CLAUDE
@@ -492,9 +513,84 @@ fn render_single_pane(
             .style(Style::default().fg(TEXT_DIM).bg(BG))
             .alignment(Alignment::Center);
         frame.render_widget(msg, inner);
+        Vec::new()
     } else {
         render_terminal_content(pane, is_focused, selection, frame, inner);
+        overlay_code_block_badges(pane, frame, inner, copy_feedback_rect)
     }
+}
+
+/// Scan the pane for code-block boxes (drawn by Claude Code CLI) and
+/// paint a small `[N]` badge at the top-right of each one. Returns the
+/// (badge rect, full text) pairs so the caller can wire them up to
+/// mouse-click copy. Skipped silently when the pane's size is degenerate.
+fn overlay_code_block_badges(
+    pane: &crate::pane::Pane,
+    frame: &mut Frame,
+    area: Rect,
+    copy_feedback_rect: Option<Rect>,
+) -> Vec<(Rect, String)> {
+    if area.width < 6 || area.height < 1 {
+        return Vec::new();
+    }
+    let blocks = pane.code_blocks();
+    // Push the badge one column left when a scrollbar is visible so
+    // the two don't overlap. `scrollbar_info` returns the full history
+    // length, which exceeds the viewport height exactly when the
+    // scrollbar is drawn.
+    let (_, total_lines) = pane.scrollbar_info();
+    let right_pad = if total_lines as u16 > area.height { 1 } else { 0 };
+    let mut out: Vec<(Rect, String)> = Vec::new();
+    let buf = frame.buffer_mut();
+    for (idx, block) in blocks.iter().enumerate() {
+        // Decide the label up-front: `[✓]` during the copy-feedback
+        // flash, `[N]` otherwise. Both are 3-char so the hit-test rect
+        // stays the same either way.
+        let default_label = format!("[{}]", idx + 1);
+        let label_w = default_label.chars().count() as u16;
+        if label_w + right_pad > area.width {
+            continue;
+        }
+        // Anchor: top-right of the block's first row, inside the pane area.
+        let badge_row = block.start_row as u16;
+        if badge_row >= area.height {
+            continue;
+        }
+        let badge_x = area.x + area.width.saturating_sub(label_w + right_pad);
+        let badge_y = area.y + badge_row;
+        let badge_rect = Rect::new(badge_x, badge_y, label_w, 1);
+        let is_copied = copy_feedback_rect == Some(badge_rect);
+        let label = if is_copied {
+            "[✓]".to_string()
+        } else {
+            default_label
+        };
+
+        // Paint each char of the badge directly into the buffer so it
+        // overwrites whatever the vt100 layer drew underneath. We avoid
+        // Paragraph here because ratatui's Paragraph can't guarantee
+        // it won't overflow into neighboring cells when the terminal
+        // font has wide glyphs. `[✓]` gets an inverted blue palette so
+        // the confirmation reads unmistakably different from the
+        // neutral green of `[N]`.
+        let (fg, bg) = if is_copied {
+            (Color::Rgb(0xff, 0xff, 0xff), ACCENT_BLUE)
+        } else {
+            (Color::Rgb(0x0d, 0x11, 0x17), ACCENT_GREEN)
+        };
+        let style = Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD);
+        for (i, ch) in label.chars().enumerate() {
+            let cx = badge_x + i as u16;
+            if let Some(cell) = buf.cell_mut((cx, badge_y)) {
+                cell.set_symbol(&ch.to_string());
+                cell.set_style(style);
+            }
+        }
+        // The detector already strips the `[cc]` marker from the
+        // block text, so the clipboard gets the command itself.
+        out.push((badge_rect, block.text.clone()));
+    }
+    out
 }
 
 fn render_terminal_content(
@@ -920,6 +1016,18 @@ fn render_status_bar(app: &App, frame: &mut Frame, area: Rect) {
         right_spans.push(Span::styled(
             format!(" \u{2387} {} ", short),
             Style::default().fg(ACCENT_BLUE),
+        ));
+    }
+
+    // Phase 4: while a copy-feedback flash is active, tell the user
+    // which block was just copied. Nothing is shown otherwise, so the
+    // status bar stays quiet until the next click.
+    if let Some((_, idx, _)) = app.copy_feedback {
+        right_spans.push(Span::styled(
+            format!(" Copied [{}] ", idx),
+            Style::default()
+                .fg(ACCENT_GREEN)
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
